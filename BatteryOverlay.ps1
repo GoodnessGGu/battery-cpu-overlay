@@ -70,6 +70,10 @@ $Settings = @{
     ChargeTargetAlert = $true      # BalancedMode II alert
     ChargeTargetPercent = 90       # Alert target %
     ChargeAlertSound = $true       # Chime on reaching target
+    PowerRecommendations = $true   # Power recommendation notifications
+    PowerThresholdWatts = 12.0     # Power alert threshold in Watts (10, 12, 15, 20)
+    PowerAlertCooldownMinutes = 5  # Cooldown between auto recommendations
+    PowerAlertSound = $true        # Sound with power recommendation
 }
 
 # Session State - Tracks ACTIVE awake time only (pauses in sleep)
@@ -105,6 +109,10 @@ if (Test-Path $SettingsFile) {
         if ($null -ne $Loaded.ChargeTargetAlert) { $Settings.ChargeTargetAlert = [bool]$Loaded.ChargeTargetAlert }
         if ($Loaded.ChargeTargetPercent) { $Settings.ChargeTargetPercent = [int]$Loaded.ChargeTargetPercent }
         if ($null -ne $Loaded.ChargeAlertSound) { $Settings.ChargeAlertSound = [bool]$Loaded.ChargeAlertSound }
+        if ($null -ne $Loaded.PowerRecommendations) { $Settings.PowerRecommendations = [bool]$Loaded.PowerRecommendations }
+        if ($Loaded.PowerThresholdWatts) { $Settings.PowerThresholdWatts = [double]$Loaded.PowerThresholdWatts }
+        if ($Loaded.PowerAlertCooldownMinutes) { $Settings.PowerAlertCooldownMinutes = [int]$Loaded.PowerAlertCooldownMinutes }
+        if ($null -ne $Loaded.PowerAlertSound) { $Settings.PowerAlertSound = [bool]$Loaded.PowerAlertSound }
         
         # Load saved session
         if ($Loaded.SessionState) {
@@ -357,6 +365,10 @@ function Save-Settings {
             ChargeTargetAlert = [bool]$Settings.ChargeTargetAlert
             ChargeTargetPercent = [int]$Settings.ChargeTargetPercent
             ChargeAlertSound = [bool]$Settings.ChargeAlertSound
+            PowerRecommendations = [bool]$Settings.PowerRecommendations
+            PowerThresholdWatts = [double]$Settings.PowerThresholdWatts
+            PowerAlertCooldownMinutes = [int]$Settings.PowerAlertCooldownMinutes
+            PowerAlertSound = [bool]$Settings.PowerAlertSound
             SessionState = $SessionState
         }
         $data | ConvertTo-Json -Depth 4 | Set-Content -Path $SettingsFile -Force
@@ -603,6 +615,215 @@ function Update-ChargeAlertMenuText {
     if ($TrayMenuChargeSound) { $TrayMenuChargeSound.Checked = [bool]$Settings.ChargeAlertSound }
 }
 
+# ----------------- Power Recommendations Engine -----------------
+$script:HighPowerSustainSec = 0
+$script:LastPowerAlertTime = [DateTime]::MinValue
+$script:LastPowerRecommendation = ""
+$script:IsAnalyzingPower = $false
+$script:ProcessorCount = [Environment]::ProcessorCount
+$script:AnalysisTimer = $null
+$script:AnalysisSnapshot1 = $null
+$script:AnalysisWatts = 0.0
+$script:AnalysisTriggerReason = ""
+$script:CurrentWatts = 0.0
+
+function Set-PowerRecommendations([bool]$enabled) {
+    $Settings.PowerRecommendations = $enabled
+    if ($MenuPowerRec) { $MenuPowerRec.IsChecked = $enabled }
+    if ($TrayMenuPowerRec) { $TrayMenuPowerRec.Checked = $enabled }
+    Save-Settings
+}
+
+function Set-PowerThreshold([double]$watts) {
+    $Settings.PowerThresholdWatts = $watts
+    Update-PowerRecommendationMenuText
+    Save-Settings
+}
+
+function Set-PowerAlertSound([bool]$enabled) {
+    $Settings.PowerAlertSound = $enabled
+    if ($MenuPowerSound) { $MenuPowerSound.IsChecked = $enabled }
+    if ($TrayMenuPowerSound) { $TrayMenuPowerSound.Checked = $enabled }
+    Save-Settings
+}
+
+function Update-PowerRecommendationMenuText {
+    $thresholdStr = "$($Settings.PowerThresholdWatts) W"
+    if ($MenuPowerThreshold) { $MenuPowerThreshold.Header = "High Power Threshold ($thresholdStr)" }
+    if ($TrayMenuPowerThreshold) { $TrayMenuPowerThreshold.Text = "High Power Threshold ($thresholdStr)" }
+
+    if ($MenuThresh10) { $MenuThresh10.IsChecked = ($Settings.PowerThresholdWatts -eq 10.0) }
+    if ($MenuThresh12) { $MenuThresh12.IsChecked = ($Settings.PowerThresholdWatts -eq 12.0) }
+    if ($MenuThresh15) { $MenuThresh15.IsChecked = ($Settings.PowerThresholdWatts -eq 15.0) }
+    if ($MenuThresh20) { $MenuThresh20.IsChecked = ($Settings.PowerThresholdWatts -eq 20.0) }
+
+    if ($TrayThresh10) { $TrayThresh10.Checked = ($Settings.PowerThresholdWatts -eq 10.0) }
+    if ($TrayThresh12) { $TrayThresh12.Checked = ($Settings.PowerThresholdWatts -eq 12.0) }
+    if ($TrayThresh15) { $TrayThresh15.Checked = ($Settings.PowerThresholdWatts -eq 15.0) }
+    if ($TrayThresh20) { $TrayThresh20.Checked = ($Settings.PowerThresholdWatts -eq 20.0) }
+
+    if ($MenuPowerRec) { $MenuPowerRec.IsChecked = [bool]$Settings.PowerRecommendations }
+    if ($TrayMenuPowerRec) { $TrayMenuPowerRec.Checked = [bool]$Settings.PowerRecommendations }
+    if ($MenuPowerSound) { $MenuPowerSound.IsChecked = [bool]$Settings.PowerAlertSound }
+    if ($TrayMenuPowerSound) { $TrayMenuPowerSound.Checked = [bool]$Settings.PowerAlertSound }
+}
+
+function Start-PowerConsumerAnalysis([string]$triggerReason, [double]$currentWatts) {
+    if ($script:IsAnalyzingPower) { return }
+    $script:IsAnalyzingPower = $true
+    $script:AnalysisWatts = $currentWatts
+    $script:AnalysisTriggerReason = $triggerReason
+
+    # Take Snapshot 1
+    $snap = @{}
+    try {
+        foreach ($p in [System.Diagnostics.Process]::GetProcesses()) {
+            try {
+                $snap[$p.Id] = [PSCustomObject]@{
+                    Name = $p.ProcessName
+                    Cpu = $p.TotalProcessorTime.TotalSeconds
+                }
+            } catch {}
+        }
+    } catch {}
+    $script:AnalysisSnapshot1 = $snap
+
+    # 1.5-second async DispatcherTimer to sample CPU
+    if ($null -eq $script:AnalysisTimer) {
+        $script:AnalysisTimer = New-Object System.Windows.Threading.DispatcherTimer
+        $script:AnalysisTimer.Interval = [TimeSpan]::FromMilliseconds(1500)
+        $script:AnalysisTimer.Add_Tick({ Complete-PowerConsumerAnalysis })
+    }
+    $script:AnalysisTimer.Start()
+}
+
+function Complete-PowerConsumerAnalysis {
+    try {
+        if ($script:AnalysisTimer) { $script:AnalysisTimer.Stop() }
+        
+        $snap1 = $script:AnalysisSnapshot1
+        $nowWatts = $script:AnalysisWatts
+        $reason = $script:AnalysisTriggerReason
+        $elapsedSec = 1.5
+
+        # Take Snapshot 2
+        $appDeltas = @{}
+        foreach ($p in [System.Diagnostics.Process]::GetProcesses()) {
+            try {
+                $id = $p.Id
+                if ($snap1 -and $snap1.ContainsKey($id)) {
+                    $c1 = $snap1[$id].Cpu
+                    $c2 = $p.TotalProcessorTime.TotalSeconds
+                    $diff = $c2 - $c1
+                    if ($diff -gt 0) {
+                        $pct = ($diff / $elapsedSec) * 100 / $script:ProcessorCount
+                        
+                        # Friendly App Name Normalization
+                        $rawName = $p.ProcessName
+                        $friendly = switch -Regex ($rawName) {
+                            "^msedge"                 { "Microsoft Edge" }
+                            "^chrome"                 { "Google Chrome" }
+                            "^brave"                  { "Brave Browser" }
+                            "^firefox"                { "Firefox" }
+                            "^MsMpEng"                { "Windows Defender" }
+                            "^CrossDeviceService"     { "Phone Link" }
+                            "^AsusScreen"             { "ASUS ScreenPad" }
+                            "^Code"                   { "VS Code" }
+                            "^Spotify"                { "Spotify" }
+                            "^Telegram"               { "Telegram" }
+                            "^Discord"                { "Discord" }
+                            "^Steam"                  { "Steam" }
+                            "^System$"                { "System Kernel" }
+                            default                   { $rawName }
+                        }
+
+                        if (-not $appDeltas.ContainsKey($friendly)) { $appDeltas[$friendly] = 0.0 }
+                        $appDeltas[$friendly] += $pct
+                    }
+                }
+            } catch {}
+        }
+
+        # Filter top apps with at least 1.0% CPU
+        $topApps = $appDeltas.GetEnumerator() | 
+            Where-Object { $_.Value -ge 1.0 } | 
+            Sort-Object Value -Descending | 
+            Select-Object -First 3
+
+        # Check NVIDIA GPU State
+        $gpuInfo = ""
+        try {
+            $nvsmi = & "nvidia-smi" --query-gpu=pstate,temperature.gpu --format=csv,noheader,nounits 2>&1
+            if ($nvsmi -match "P0") {
+                $gpuInfo = "NVIDIA GPU is active (P0 state)."
+            }
+        } catch {}
+
+        # Build notification strings
+        $title = if ($reason -eq "Automatic") {
+            "⚡ High Power Draw: $([math]::Round($nowWatts, 1)) W"
+        } else {
+            "📊 Power Analysis: $([math]::Round($nowWatts, 1)) W"
+        }
+
+        $appLines = @()
+        foreach ($app in $topApps) {
+            $appLines += "$($app.Key) ($([math]::Round($app.Value, 0))% CPU)"
+        }
+        $driversStr = if ($appLines.Count -gt 0) {
+            "Top power drivers: " + ($appLines -join ", ") + "."
+        } else {
+            "No single app is dominating CPU."
+        }
+
+        # Actionable Recommendation
+        $recommendation = ""
+        if ($gpuInfo) {
+            $recommendation = "Tip: Set NVIDIA to Integrated in Control Panel or close 3D apps to save ~8W."
+        } elseif ($appDeltas.ContainsKey("Microsoft Edge") -or $appDeltas.ContainsKey("Google Chrome") -or $appDeltas.ContainsKey("Brave Browser")) {
+            $recommendation = "Tip: Put inactive browser tabs to sleep or enable Efficiency Mode."
+        } elseif ($appDeltas.ContainsKey("ASUS ScreenPad")) {
+            $recommendation = "Tip: Switch ScreenPad (F6) to standard touchpad mode."
+        } elseif ($appDeltas.ContainsKey("Windows Defender")) {
+            $recommendation = "Tip: Background antivirus scan in progress; will settle shortly."
+        } else {
+            $recommendation = "Tip: Lower screen brightness or close unused apps to drop below 10W."
+        }
+
+        $msgParts = @()
+        $msgParts += $driversStr
+        if ($gpuInfo) { $msgParts += $gpuInfo }
+        $msgParts += $recommendation
+        $fullMsg = $msgParts -join " "
+
+        # Truncate if overly long for balloon tip
+        if ($fullMsg.Length -gt 250) { $fullMsg = $fullMsg.Substring(0, 247) + "..." }
+
+        # Cache last recommendation
+        $script:LastPowerRecommendation = "$title - $fullMsg"
+
+        # Show notification
+        if ($NotifyIcon) {
+            $iconType = if ($nowWatts -ge $Settings.PowerThresholdWatts) { 
+                [System.Windows.Forms.ToolTipIcon]::Warning 
+            } else { 
+                [System.Windows.Forms.ToolTipIcon]::Info 
+            }
+            $NotifyIcon.ShowBalloonTip(8000, $title, $fullMsg, $iconType)
+        }
+
+        # Play sound if enabled
+        if ($Settings.PowerAlertSound) {
+            try { [System.Media.SystemSounds]::Asterisk.Play() } catch {}
+        }
+
+    } catch {
+        # Silent recovery
+    } finally {
+        $script:IsAnalyzingPower = $false
+    }
+}
+
 $BtnToggleCard.Add_Click({
     Set-SessionCardVisibility (-not $Settings.ShowSessionCard)
     Save-Settings
@@ -762,6 +983,68 @@ $MenuChargeSound.Add_Click({
     Set-ChargeAlertSound (-not $Settings.ChargeAlertSound)
 })
 $ContextMenu.Items.Add($MenuChargeSound) | Out-Null
+
+# Menu Item: Power Recommendations Toggle
+$MenuPowerRec = New-Object System.Windows.Controls.MenuItem
+$MenuPowerRec.Header = "Power Recommendations (Alerts)"
+$MenuPowerRec.IsCheckable = $true
+$MenuPowerRec.IsChecked = $Settings.PowerRecommendations
+$MenuPowerRec.Add_Click({
+    Set-PowerRecommendations (-not $Settings.PowerRecommendations)
+})
+$ContextMenu.Items.Add($MenuPowerRec) | Out-Null
+
+# Menu Item: High Power Threshold Submenu
+$MenuPowerThreshold = New-Object System.Windows.Controls.MenuItem
+$MenuPowerThreshold.Header = "High Power Threshold ($($Settings.PowerThresholdWatts) W)"
+
+$MenuThresh10 = New-Object System.Windows.Controls.MenuItem
+$MenuThresh10.Header = "10 W (Aggressive)"
+$MenuThresh10.IsCheckable = $true
+$MenuThresh10.IsChecked = ($Settings.PowerThresholdWatts -eq 10.0)
+$MenuThresh10.Add_Click({ Set-PowerThreshold 10.0 })
+$MenuPowerThreshold.Items.Add($MenuThresh10) | Out-Null
+
+$MenuThresh12 = New-Object System.Windows.Controls.MenuItem
+$MenuThresh12.Header = "12 W (Recommended)"
+$MenuThresh12.IsCheckable = $true
+$MenuThresh12.IsChecked = ($Settings.PowerThresholdWatts -eq 12.0)
+$MenuThresh12.Add_Click({ Set-PowerThreshold 12.0 })
+$MenuPowerThreshold.Items.Add($MenuThresh12) | Out-Null
+
+$MenuThresh15 = New-Object System.Windows.Controls.MenuItem
+$MenuThresh15.Header = "15 W (Moderate)"
+$MenuThresh15.IsCheckable = $true
+$MenuThresh15.IsChecked = ($Settings.PowerThresholdWatts -eq 15.0)
+$MenuThresh15.Add_Click({ Set-PowerThreshold 15.0 })
+$MenuPowerThreshold.Items.Add($MenuThresh15) | Out-Null
+
+$MenuThresh20 = New-Object System.Windows.Controls.MenuItem
+$MenuThresh20.Header = "20 W (Heavy Only)"
+$MenuThresh20.IsCheckable = $true
+$MenuThresh20.IsChecked = ($Settings.PowerThresholdWatts -eq 20.0)
+$MenuThresh20.Add_Click({ Set-PowerThreshold 20.0 })
+$MenuPowerThreshold.Items.Add($MenuThresh20) | Out-Null
+
+$ContextMenu.Items.Add($MenuPowerThreshold) | Out-Null
+
+# Menu Item: Check Power Consumers Now (Manual trigger)
+$MenuCheckConsumers = New-Object System.Windows.Controls.MenuItem
+$MenuCheckConsumers.Header = "Check Top Power Consumers Now"
+$MenuCheckConsumers.Add_Click({
+    Start-PowerConsumerAnalysis -triggerReason "Manual" -currentWatts $script:CurrentWatts
+})
+$ContextMenu.Items.Add($MenuCheckConsumers) | Out-Null
+
+# Menu Item: Power Alert Sound Toggle
+$MenuPowerSound = New-Object System.Windows.Controls.MenuItem
+$MenuPowerSound.Header = "Play Sound on Recommendation"
+$MenuPowerSound.IsCheckable = $true
+$MenuPowerSound.IsChecked = $Settings.PowerAlertSound
+$MenuPowerSound.Add_Click({
+    Set-PowerAlertSound (-not $Settings.PowerAlertSound)
+})
+$ContextMenu.Items.Add($MenuPowerSound) | Out-Null
 
 # Menu Item: Reset Current Battery Session
 $MenuResetSession = New-Object System.Windows.Controls.MenuItem
@@ -984,6 +1267,59 @@ $TrayMenuChargeSound.Add_Click({
     Set-ChargeAlertSound (-not $Settings.ChargeAlertSound)
 })
 $TrayContextMenu.Items.Add($TrayMenuChargeSound) | Out-Null
+
+# Tray Menu Items: Power Recommendations
+$TrayMenuPowerRec = New-Object System.Windows.Forms.ToolStripMenuItem
+$TrayMenuPowerRec.Text = "Power Recommendations"
+$TrayMenuPowerRec.Checked = $Settings.PowerRecommendations
+$TrayMenuPowerRec.Add_Click({
+    Set-PowerRecommendations (-not $Settings.PowerRecommendations)
+})
+$TrayContextMenu.Items.Add($TrayMenuPowerRec) | Out-Null
+
+$TrayMenuCheckConsumers = New-Object System.Windows.Forms.ToolStripMenuItem
+$TrayMenuCheckConsumers.Text = "Check Power Consumers Now"
+$TrayMenuCheckConsumers.Add_Click({
+    Start-PowerConsumerAnalysis -triggerReason "Manual" -currentWatts $script:CurrentWatts
+})
+$TrayContextMenu.Items.Add($TrayMenuCheckConsumers) | Out-Null
+
+$TrayMenuPowerThreshold = New-Object System.Windows.Forms.ToolStripMenuItem
+$TrayMenuPowerThreshold.Text = "High Power Threshold ($($Settings.PowerThresholdWatts) W)"
+
+$TrayThresh10 = New-Object System.Windows.Forms.ToolStripMenuItem
+$TrayThresh10.Text = "10 W (Aggressive)"
+$TrayThresh10.Checked = ($Settings.PowerThresholdWatts -eq 10.0)
+$TrayThresh10.Add_Click({ Set-PowerThreshold 10.0 })
+$TrayMenuPowerThreshold.DropDownItems.Add($TrayThresh10) | Out-Null
+
+$TrayThresh12 = New-Object System.Windows.Forms.ToolStripMenuItem
+$TrayThresh12.Text = "12 W (Recommended)"
+$TrayThresh12.Checked = ($Settings.PowerThresholdWatts -eq 12.0)
+$TrayThresh12.Add_Click({ Set-PowerThreshold 12.0 })
+$TrayMenuPowerThreshold.DropDownItems.Add($TrayThresh12) | Out-Null
+
+$TrayThresh15 = New-Object System.Windows.Forms.ToolStripMenuItem
+$TrayThresh15.Text = "15 W (Moderate)"
+$TrayThresh15.Checked = ($Settings.PowerThresholdWatts -eq 15.0)
+$TrayThresh15.Add_Click({ Set-PowerThreshold 15.0 })
+$TrayMenuPowerThreshold.DropDownItems.Add($TrayThresh15) | Out-Null
+
+$TrayThresh20 = New-Object System.Windows.Forms.ToolStripMenuItem
+$TrayThresh20.Text = "20 W (Heavy Only)"
+$TrayThresh20.Checked = ($Settings.PowerThresholdWatts -eq 20.0)
+$TrayThresh20.Add_Click({ Set-PowerThreshold 20.0 })
+$TrayMenuPowerThreshold.DropDownItems.Add($TrayThresh20) | Out-Null
+
+$TrayContextMenu.Items.Add($TrayMenuPowerThreshold) | Out-Null
+
+$TrayMenuPowerSound = New-Object System.Windows.Forms.ToolStripMenuItem
+$TrayMenuPowerSound.Text = "Play Sound on Recommendation"
+$TrayMenuPowerSound.Checked = $Settings.PowerAlertSound
+$TrayMenuPowerSound.Add_Click({
+    Set-PowerAlertSound (-not $Settings.PowerAlertSound)
+})
+$TrayContextMenu.Items.Add($TrayMenuPowerSound) | Out-Null
 
 $TrayMenuResetCounter = New-Object System.Windows.Forms.ToolStripMenuItem
 $TrayMenuResetCounter.Text = "Reset Session Counter"
@@ -1377,6 +1713,8 @@ function Update-BatteryStats {
             if ($percentInt -lt ($Settings.ChargeTargetPercent - 3)) {
                 $script:ChargeTargetAlertFired = $false
             }
+            $script:HighPowerSustainSec = 0
+            $script:CurrentWatts = 0.0
 
             if ($Settings.ChargeTargetAlert -and ($percentInt -ge $Settings.ChargeTargetPercent)) {
                 if (-not $script:ChargeTargetAlertFired) {
@@ -1417,8 +1755,24 @@ function Update-BatteryStats {
             $script:ChargeTargetAlertFired = $false
             $TxtRemaining.Foreground = $BrushWhite
             $watts = [math]::Round($dischargeRate / 1000, 1)
+            $script:CurrentWatts = $watts
             $TxtWattage.Text = "$watts W"
             $statusSummary = "$watts W"
+
+            # ----------------- High Power Draw Recommendation Trigger -----------------
+            if ($Settings.PowerRecommendations -and ($watts -ge $Settings.PowerThresholdWatts)) {
+                $script:HighPowerSustainSec++
+                if ($script:HighPowerSustainSec -ge 8 -and (-not $script:IsAnalyzingPower)) {
+                    $nowAlertUtc = [DateTime]::UtcNow
+                    $cooldownSec = [double]($Settings.PowerAlertCooldownMinutes * 60)
+                    if (($nowAlertUtc - $script:LastPowerAlertTime).TotalSeconds -ge $cooldownSec) {
+                        $script:LastPowerAlertTime = $nowAlertUtc
+                        Start-PowerConsumerAnalysis -triggerReason "Automatic" -currentWatts $watts
+                    }
+                }
+            } else {
+                $script:HighPowerSustainSec = [math]::Max(0, ($script:HighPowerSustainSec - 2))
+            }
 
             if ($watts -le 8.5) {
                 $TxtIcon.Text = $IconBolt
@@ -1523,6 +1877,7 @@ Set-CompactMode $Settings.Compact
 Set-CapacitySlotVisibility $Settings.ShowCapacitySlot
 Set-TdpSlotVisibility $Settings.ShowTdpSlot
 Update-ChargeAlertMenuText
+Update-PowerRecommendationMenuText
 Update-BatteryStats
 
 # Ensure window is explicitly restored and shown

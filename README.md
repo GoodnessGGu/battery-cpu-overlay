@@ -13,6 +13,12 @@ Designed specifically to be sleek, distraction-free, and consume virtually zero 
   - **Amber** (8.5 W – 15 W): Normal / moderate usage.
   - **Red** (> 15 W): Heavy energy consumption.
   - **Emerald Green**: Plugged into AC (displays live `+X.X W` charging rate).
+- **💡 Smart Power Recommendations & High-Drain App Alerts (New!):**
+  - **Automatic High-Draw Detection:** Continuously monitors live battery discharge rate. When power draw sustains above your chosen threshold (default: 12.0 W; presets for 10W, 12W, 15W, 20W) for 8+ seconds, the app automatically diagnoses what is driving the consumption.
+  - **App & Hardware Attribution:** Pinpoints the top apps consuming CPU (e.g. Microsoft Edge, Google Chrome, Windows Defender, Phone Link, ScreenPad) and detects whether your discrete NVIDIA GPU is awake in high-power P0 state (~8W–12W draw).
+  - **Actionable Tips:** Delivers a native Windows balloon notification with practical advice (e.g. sleeping inactive browser tabs, switching NVIDIA to integrated graphics, or toggling ScreenPad to standard touchpad mode to drop below 10W).
+  - **On-Demand Analysis:** Right-click the overlay or tray icon anytime and choose **Check Top Power Consumers Now** for instant analysis.
+  - **Anti-Spam Cooldown:** Smart 5-minute cooldown prevents repetitive alerts while you work.
 - **🔔 Smart Charge Target Alert ("BalancedMode II" at 90%):**
   - Designed for laptops (like ASUS ZenBooks) whose hardware firmware only allows 80% or 100% caps. BalancedMode II gives you 90% battery capacity for extended unplugged endurance while protecting battery lifespan.
   - **Custom Target Level:** Select between 80% (ASUS Balanced), 85%, **90% (BalancedMode II)**, or 95% target thresholds.
@@ -94,6 +100,7 @@ This creates a **Battery Overlay** shortcut directly on your Desktop with native
 | **Click `▾` / `▴`** | Collapse or expand the Battery Session Counter Card (persists across restarts). |
 | **Right Click (Overlay)** | Open settings menu (Toggle TDP Slot, TDP Format, Toggle Capacity Slot, Capacity Format, Charge Target Alert / BalancedMode II, Compact Mode, Show/Hide Session Card, Reset Counter, Always On Top, Opacity, Reset Position, Exit). |
 | **Charge Target Alert** | Configure in Right Click Menu or Tray Menu: Toggle alert on/off, choose target (80%, 85%, 90% BalancedMode II, 95%), or toggle alert sound chime. |
+| **Power Recommendations** | Automatically notifies when high power draw persists. Right-click → **Check Top Power Consumers Now** to analyze apps anytime, or adjust threshold (10W, 12W, 15W, 20W). |
 | **Click `✕`** | Minimize / hide overlay to the Hidden Icons tray. |
 | **Tray Icon (Left Click)** | Toggle overlay visibility (Show / Hide). |
 | **Tray Icon (Right Click)** | Access quick controls, toggle capacity slot, toggle session card, or **Exit Completely**. |
