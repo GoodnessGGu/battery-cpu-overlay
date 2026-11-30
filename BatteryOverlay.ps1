@@ -47,6 +47,7 @@ $IconBat     = [char]::ConvertFromUtf32(0x1F50B)  # 🔋
 $IconBatLow  = [char]::ConvertFromUtf32(0x1FAAB)  # 🪫
 $IconTemp    = [char]::ConvertFromUtf32(0x1F321)  # 🌡
 $IconBell    = [char]::ConvertFromUtf32(0x1F514)  # 🔔
+$IconSleep   = [char]::ConvertFromUtf32(0x1F4A4)  # 💤
 
 # Path configuration
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -74,6 +75,8 @@ $Settings = @{
     PowerThresholdWatts = 12.0     # Power alert threshold in Watts (10, 12, 15, 20)
     PowerAlertCooldownMinutes = 5  # Cooldown between auto recommendations
     PowerAlertSound = $true        # Sound with power recommendation
+    AutoHibernateEnabled = $false  # Auto-hibernate on battery drop after AC loss
+    AutoHibernatePercent = 20      # Battery % threshold to trigger auto-hibernate
 }
 
 # Session State - Tracks ACTIVE awake time only (pauses in sleep)
@@ -113,6 +116,11 @@ if (Test-Path $SettingsFile) {
         if ($Loaded.PowerThresholdWatts) { $Settings.PowerThresholdWatts = [double]$Loaded.PowerThresholdWatts }
         if ($Loaded.PowerAlertCooldownMinutes) { $Settings.PowerAlertCooldownMinutes = [int]$Loaded.PowerAlertCooldownMinutes }
         if ($null -ne $Loaded.PowerAlertSound) { $Settings.PowerAlertSound = [bool]$Loaded.PowerAlertSound }
+        if ($null -ne $Loaded.AutoHibernateEnabled) { $Settings.AutoHibernateEnabled = [bool]$Loaded.AutoHibernateEnabled }
+        if ($null -ne $Loaded.AutoHibernatePercent) {
+            $hp = [int]$Loaded.AutoHibernatePercent
+            if ($hp -ge 5 -and $hp -le 95) { $Settings.AutoHibernatePercent = $hp }
+        }
         
         # Load saved session
         if ($Loaded.SessionState) {
@@ -369,6 +377,8 @@ function Save-Settings {
             PowerThresholdWatts = [double]$Settings.PowerThresholdWatts
             PowerAlertCooldownMinutes = [int]$Settings.PowerAlertCooldownMinutes
             PowerAlertSound = [bool]$Settings.PowerAlertSound
+            AutoHibernateEnabled = [bool]$Settings.AutoHibernateEnabled
+            AutoHibernatePercent = [int]$Settings.AutoHibernatePercent
             SessionState = $SessionState
         }
         $data | ConvertTo-Json -Depth 4 | Set-Content -Path $SettingsFile -Force
@@ -824,6 +834,145 @@ function Complete-PowerConsumerAnalysis {
     }
 }
 
+# ----------------- Auto-Hibernate on AC Loss Engine -----------------
+$script:HibernateCountdownSec = -1
+$script:HibernateDisarmedThisCycle = $false
+$script:HibernatePresets = @(10, 15, 20, 25, 30, 40, 50)
+$script:MenuHibernateItems = @{}
+$script:TrayHibernateItems = @{}
+
+function Update-AutoHibernateMenuText {
+    $txt = "Auto-Hibernate on AC Loss ($($Settings.AutoHibernatePercent)%)"
+    if ($MenuAutoHibernate) {
+        $MenuAutoHibernate.Header = $txt
+        $MenuAutoHibernate.IsChecked = [bool]$Settings.AutoHibernateEnabled
+    }
+    if ($TrayMenuAutoHibernate) {
+        $TrayMenuAutoHibernate.Text = $txt
+        $TrayMenuAutoHibernate.Checked = [bool]$Settings.AutoHibernateEnabled
+    }
+
+    $levelTxt = "Hibernate Battery Level ($($Settings.AutoHibernatePercent)%)"
+    if ($MenuHibernateLevel) { $MenuHibernateLevel.Header = $levelTxt }
+    if ($TrayMenuHibernateLevel) { $TrayMenuHibernateLevel.Text = $levelTxt }
+
+    $isCustom = $true
+    foreach ($p in $script:HibernatePresets) {
+        $match = ($Settings.AutoHibernatePercent -eq $p)
+        if ($match) { $isCustom = $false }
+        if ($script:MenuHibernateItems.ContainsKey($p)) { $script:MenuHibernateItems[$p].IsChecked = $match }
+        if ($script:TrayHibernateItems.ContainsKey($p)) { $script:TrayHibernateItems[$p].Checked = $match }
+    }
+    if ($MenuHibernateCustom) { $MenuHibernateCustom.IsChecked = $isCustom }
+    if ($TrayMenuHibernateCustom) { $TrayMenuHibernateCustom.Checked = $isCustom }
+
+    $pending = ($script:HibernateCountdownSec -ge 0)
+    if ($MenuHibernateCancel) { $MenuHibernateCancel.IsEnabled = $pending }
+    if ($TrayMenuHibernateCancel) { $TrayMenuHibernateCancel.Enabled = $pending }
+}
+
+function Set-AutoHibernateEnabled([bool]$enabled) {
+    $Settings.AutoHibernateEnabled = $enabled
+    $script:HibernateCountdownSec = -1
+    if ($enabled) {
+        $script:HibernateDisarmedThisCycle = $false
+    }
+    Update-AutoHibernateMenuText
+    Save-Settings
+}
+
+function Set-AutoHibernatePercent([int]$pct, [bool]$enableNow = $false) {
+    if ($pct -lt 5) { $pct = 5 }
+    if ($pct -gt 95) { $pct = 95 }
+    $Settings.AutoHibernatePercent = $pct
+    $script:HibernateCountdownSec = -1
+    $script:HibernateDisarmedThisCycle = $false
+    if ($enableNow) {
+        $Settings.AutoHibernateEnabled = $true
+    }
+    Update-AutoHibernateMenuText
+    Save-Settings
+}
+
+function Cancel-PendingHibernate([bool]$showNotice = $true) {
+    if ($script:HibernateCountdownSec -ge 0) {
+        $script:HibernateCountdownSec = -1
+        $script:HibernateDisarmedThisCycle = $true
+        Update-AutoHibernateMenuText
+        if ($showNotice -and $NotifyIcon) {
+            try {
+                $NotifyIcon.ShowBalloonTip(4000, "Auto-Hibernate Cancelled", "Cancelled for this battery cycle. It will automatically re-arm when AC power is plugged back in.", [System.Windows.Forms.ToolTipIcon]::Info)
+            } catch {}
+        }
+    }
+}
+
+function Show-CustomHibernateDialog {
+    $dlgXaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        Title="Auto-Hibernate Threshold" Width="280" Height="155"
+        WindowStartupLocation="CenterScreen" ResizeMode="NoResize"
+        Topmost="True" Background="#16161A" Foreground="#F8FAFC"
+        WindowStyle="ToolWindow">
+    <StackPanel Margin="16,12,16,12">
+        <TextBlock Text="Hibernate when AC is off and battery reaches (%):" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,8" Foreground="#E2E8F0"/>
+        <TextBox Name="TxtCustomPct" Text="$($Settings.AutoHibernatePercent)" FontSize="14" Padding="6,4" Background="#1E293B" Foreground="#F8FAFC" BorderBrush="#475569" CaretBrush="#38BDF8"/>
+        <TextBlock Text="Valid range: 5% - 95%" FontSize="10.5" Foreground="#94A3B8" Margin="0,4,0,10"/>
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button Name="BtnOk" Content="Set &amp; Enable" Width="90" Height="26" Margin="0,0,8,0" Background="#0284C7" Foreground="#FFFFFF" BorderThickness="0" IsDefault="True"/>
+            <Button Name="BtnCancel" Content="Cancel" Width="70" Height="26" Background="#334155" Foreground="#E2E8F0" BorderThickness="0" IsCancel="True"/>
+        </StackPanel>
+    </StackPanel>
+</Window>
+"@
+    try {
+        $r = [System.Xml.XmlReader]::Create([System.IO.StringReader]::new($dlgXaml))
+        $dlg = [System.Windows.Markup.XamlReader]::Load($r)
+        $txtBox = $dlg.FindName("TxtCustomPct")
+        $btnOk = $dlg.FindName("BtnOk")
+        $txtBox.SelectAll()
+        $txtBox.Focus() | Out-Null
+
+        $btnOk.Add_Click({
+            $parsed = 0
+            if ([int]::TryParse($txtBox.Text.Trim(), [ref]$parsed) -and $parsed -ge 5 -and $parsed -le 95) {
+                Set-AutoHibernatePercent $parsed $true
+                $dlg.DialogResult = $true
+                $dlg.Close()
+            } else {
+                [System.Windows.MessageBox]::Show("Please enter a whole number between 5 and 95.", "Invalid Percentage", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Warning) | Out-Null
+            }
+        })
+        $dlg.ShowDialog() | Out-Null
+    } catch {}
+}
+
+function Invoke-SystemHibernate {
+    try {
+        $script:HibernateDisarmedThisCycle = $true
+        $script:HibernateCountdownSec = -1
+        $script:LastTickUtc = [DateTime]::UtcNow
+        Update-AutoHibernateMenuText
+        Save-Settings
+
+        if ($NotifyIcon) {
+            try {
+                $NotifyIcon.ShowBalloonTip(3000, "💤 Hibernating Now", "Battery reached $($Settings.AutoHibernatePercent)% on battery power. Saving session and hibernating.", [System.Windows.Forms.ToolTipIcon]::Warning)
+            } catch {}
+        }
+
+        $ok = [System.Windows.Forms.Application]::SetSuspendState([System.Windows.Forms.PowerState]::Hibernate, $false, $false)
+        if (-not $ok) {
+            Start-Process -FilePath "shutdown.exe" -ArgumentList "/h" -WindowStyle Hidden
+        }
+    } catch {
+        try {
+            $errLog = Join-Path $ScriptDir "error.log"
+            "Hibernate failed: $($_.Exception.ToString())" | Set-Content -Path $errLog
+        } catch {}
+    }
+}
+
 $BtnToggleCard.Add_Click({
     Set-SessionCardVisibility (-not $Settings.ShowSessionCard)
     Save-Settings
@@ -1045,6 +1194,47 @@ $MenuPowerSound.Add_Click({
     Set-PowerAlertSound (-not $Settings.PowerAlertSound)
 })
 $ContextMenu.Items.Add($MenuPowerSound) | Out-Null
+
+$ContextMenu.Items.Add((New-Object System.Windows.Controls.Separator)) | Out-Null
+
+# Menu Item: Auto-Hibernate on AC Loss
+$MenuAutoHibernate = New-Object System.Windows.Controls.MenuItem
+$MenuAutoHibernate.Header = "Auto-Hibernate on AC Loss ($($Settings.AutoHibernatePercent)%)"
+$MenuAutoHibernate.IsCheckable = $true
+$MenuAutoHibernate.IsChecked = $Settings.AutoHibernateEnabled
+$MenuAutoHibernate.Add_Click({
+    Set-AutoHibernateEnabled (-not $Settings.AutoHibernateEnabled)
+})
+$ContextMenu.Items.Add($MenuAutoHibernate) | Out-Null
+
+# Menu Item: Hibernate Battery Level Submenu
+$MenuHibernateLevel = New-Object System.Windows.Controls.MenuItem
+$MenuHibernateLevel.Header = "Hibernate Battery Level ($($Settings.AutoHibernatePercent)%)"
+foreach ($p in $script:HibernatePresets) {
+    $subItem = New-Object System.Windows.Controls.MenuItem
+    $subItem.Header = "$p%" + $(if ($p -eq 20) { " (Recommended)" } else { "" })
+    $subItem.IsCheckable = $true
+    $subItem.IsChecked = ($Settings.AutoHibernatePercent -eq $p)
+    $val = $p
+    $subItem.Add_Click({ Set-AutoHibernatePercent $val $true }.GetNewClosure())
+    $MenuHibernateLevel.Items.Add($subItem) | Out-Null
+    $script:MenuHibernateItems[$p] = $subItem
+}
+$MenuHibernateCustom = New-Object System.Windows.Controls.MenuItem
+$MenuHibernateCustom.Header = "Custom %..."
+$MenuHibernateCustom.IsCheckable = $true
+$MenuHibernateCustom.Add_Click({ Show-CustomHibernateDialog })
+$MenuHibernateLevel.Items.Add($MenuHibernateCustom) | Out-Null
+$ContextMenu.Items.Add($MenuHibernateLevel) | Out-Null
+
+# Menu Item: Cancel Pending Hibernate
+$MenuHibernateCancel = New-Object System.Windows.Controls.MenuItem
+$MenuHibernateCancel.Header = "Cancel Pending Hibernate"
+$MenuHibernateCancel.IsEnabled = $false
+$MenuHibernateCancel.Add_Click({ Cancel-PendingHibernate $true })
+$ContextMenu.Items.Add($MenuHibernateCancel) | Out-Null
+
+$ContextMenu.Items.Add((New-Object System.Windows.Controls.Separator)) | Out-Null
 
 # Menu Item: Reset Current Battery Session
 $MenuResetSession = New-Object System.Windows.Controls.MenuItem
@@ -1321,6 +1511,42 @@ $TrayMenuPowerSound.Add_Click({
 })
 $TrayContextMenu.Items.Add($TrayMenuPowerSound) | Out-Null
 
+$TrayContextMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
+
+# Tray Menu Items: Auto-Hibernate on AC Loss
+$TrayMenuAutoHibernate = New-Object System.Windows.Forms.ToolStripMenuItem
+$TrayMenuAutoHibernate.Text = "Auto-Hibernate on AC Loss ($($Settings.AutoHibernatePercent)%)"
+$TrayMenuAutoHibernate.Checked = $Settings.AutoHibernateEnabled
+$TrayMenuAutoHibernate.Add_Click({
+    Set-AutoHibernateEnabled (-not $Settings.AutoHibernateEnabled)
+})
+$TrayContextMenu.Items.Add($TrayMenuAutoHibernate) | Out-Null
+
+$TrayMenuHibernateLevel = New-Object System.Windows.Forms.ToolStripMenuItem
+$TrayMenuHibernateLevel.Text = "Hibernate Battery Level ($($Settings.AutoHibernatePercent)%)"
+foreach ($p in $script:HibernatePresets) {
+    $tItem = New-Object System.Windows.Forms.ToolStripMenuItem
+    $tItem.Text = "$p%" + $(if ($p -eq 20) { " (Recommended)" } else { "" })
+    $tItem.Checked = ($Settings.AutoHibernatePercent -eq $p)
+    $val = $p
+    $tItem.Add_Click({ Set-AutoHibernatePercent $val $true }.GetNewClosure())
+    $TrayMenuHibernateLevel.DropDownItems.Add($tItem) | Out-Null
+    $script:TrayHibernateItems[$p] = $tItem
+}
+$TrayMenuHibernateCustom = New-Object System.Windows.Forms.ToolStripMenuItem
+$TrayMenuHibernateCustom.Text = "Custom %..."
+$TrayMenuHibernateCustom.Add_Click({ Show-CustomHibernateDialog })
+$TrayMenuHibernateLevel.DropDownItems.Add($TrayMenuHibernateCustom) | Out-Null
+$TrayContextMenu.Items.Add($TrayMenuHibernateLevel) | Out-Null
+
+$TrayMenuHibernateCancel = New-Object System.Windows.Forms.ToolStripMenuItem
+$TrayMenuHibernateCancel.Text = "Cancel Pending Hibernate"
+$TrayMenuHibernateCancel.Enabled = $false
+$TrayMenuHibernateCancel.Add_Click({ Cancel-PendingHibernate $true })
+$TrayContextMenu.Items.Add($TrayMenuHibernateCancel) | Out-Null
+
+$TrayContextMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
+
 $TrayMenuResetCounter = New-Object System.Windows.Forms.ToolStripMenuItem
 $TrayMenuResetCounter.Text = "Reset Session Counter"
 $TrayMenuResetCounter.Add_Click({
@@ -1412,6 +1638,17 @@ $PercentClickHandler = {
 }
 $TxtPercent.Add_MouseDown($PercentClickHandler)
 $TxtBatteryIcon.Add_MouseDown($PercentClickHandler)
+
+# Click on timer/countdown cancels pending auto-hibernate when countdown is active
+$TimerCancelHandler = {
+    param($s, $e)
+    if ($e.ChangedButton -eq [System.Windows.Input.MouseButton]::Left -and $script:HibernateCountdownSec -ge 0) {
+        Cancel-PendingHibernate $true
+        $e.Handled = $true
+    }
+}
+$TxtRemaining.Add_MouseDown($TimerCancelHandler)
+$TxtTimeIcon.Add_MouseDown($TimerCancelHandler)
 
 # Drag window & Double-click toggle
 $MainBorder.Add_MouseLeftButtonDown({
@@ -1512,8 +1749,10 @@ $script:PowerModeHandler = {
         if ($e.Mode -eq [Microsoft.Win32.PowerModes]::Suspend) {
             $script:LastTickUtc = [DateTime]::UtcNow
         } elseif ($e.Mode -eq [Microsoft.Win32.PowerModes]::Resume) {
-            # Waking from sleep: reset tick timer so sleeping hours are NEVER added!
+            # Waking from sleep/hibernate: reset tick timer and clear any countdown
             $script:LastTickUtc = [DateTime]::UtcNow
+            $script:HibernateCountdownSec = -1
+            Update-AutoHibernateMenuText
             Update-BatteryStats
         } elseif ($e.Mode -eq [Microsoft.Win32.PowerModes]::StatusChange) {
             # Power status changed (AC plugged / unplugged)
@@ -1577,6 +1816,14 @@ function Update-BatteryStats {
 
         # Update Capacity Slot Text & Tooltip
         Update-CapacityText
+
+        $pctTip = "Battery Percentage (Click to toggle % / Wh)"
+        if ($Settings.AutoHibernateEnabled) {
+            $hibState = if ($script:HibernateDisarmedThisCycle) { "Cancelled until AC" } else { "Armed at $($Settings.AutoHibernatePercent)%" }
+            $pctTip += " • Auto-Hibernate: $hibState"
+        }
+        $TxtPercent.ToolTip = $pctTip
+        $TxtBatteryIcon.ToolTip = $pctTip
 
         if ($percentInt -le 20) {
             $TxtBatteryIcon.Text = $IconBatLow
@@ -1707,7 +1954,26 @@ function Update-BatteryStats {
             $TxtWattage.Foreground = $BrushGreenLight
             $TxtTimeIcon.Text = $IconPlug
             $TxtTimeIcon.Foreground = $BrushGreen
+            $TxtTimeIcon.Cursor = [System.Windows.Input.Cursors]::SizeAll
             $TxtRemaining.Foreground = $BrushWhite
+            $TxtRemaining.Cursor = [System.Windows.Input.Cursors]::SizeAll
+
+            # Cancel any pending auto-hibernate countdown and re-arm on AC
+            if ($script:HibernateCountdownSec -ge 0) {
+                $script:HibernateCountdownSec = -1
+                Update-AutoHibernateMenuText
+                if ($NotifyIcon) {
+                    try {
+                        $NotifyIcon.ShowBalloonTip(3500, "Auto-Hibernate Aborted", "AC power restored. Auto-Hibernate re-armed.", [System.Windows.Forms.ToolTipIcon]::Info)
+                    } catch {}
+                }
+            }
+            if ($Settings.Compact) {
+                $Sep3.Visibility = [System.Windows.Visibility]::Collapsed
+                $TxtTimeIcon.Visibility = [System.Windows.Visibility]::Collapsed
+                $TxtRemaining.Visibility = [System.Windows.Visibility]::Collapsed
+            }
+            $script:HibernateDisarmedThisCycle = $false
 
             # Reset alert latch if battery dropped below target by at least 3% while on AC
             if ($percentInt -lt ($Settings.ChargeTargetPercent - 3)) {
@@ -1788,11 +2054,55 @@ function Update-BatteryStats {
                 $TxtWattage.Foreground = $BrushRedLight
             }
 
-            # Top bar displays the LIVE RUNNING STOPWATCH!
-            $TxtTimeIcon.Text = $IconClock
-            $TxtTimeIcon.Foreground = $BrushSky
-            $TxtRemaining.Text = $liveStopwatch
-            $TxtRemaining.ToolTip = "Active time on battery (excluding sleep) • Est. $estLeftStr remaining"
+            # ----------------- Auto-Hibernate on AC Loss Check -----------------
+            if ($Settings.AutoHibernateEnabled -and (-not $script:HibernateDisarmedThisCycle) -and (-not $wasAsleep) -and ($percentInt -le $Settings.AutoHibernatePercent)) {
+                if ($script:HibernateCountdownSec -lt 0) {
+                    $script:HibernateCountdownSec = 30
+                    Update-AutoHibernateMenuText
+                    try { [System.Media.SystemSounds]::Exclamation.Play() } catch {}
+                    if ($NotifyIcon) {
+                        try {
+                            $NotifyIcon.ShowBalloonTip(8000, "💤 Auto-Hibernate Triggered ($percentInt%)", "AC is off and battery reached $($Settings.AutoHibernatePercent)%. Hibernating in 30s! Plug AC or click overlay timer to cancel.", [System.Windows.Forms.ToolTipIcon]::Warning)
+                        } catch {}
+                    }
+                } else {
+                    $script:HibernateCountdownSec--
+                    if ($script:HibernateCountdownSec -le 0) {
+                        Invoke-SystemHibernate
+                        return
+                    }
+                }
+            } elseif ($script:HibernateCountdownSec -ge 0 -and ((-not $Settings.AutoHibernateEnabled) -or ($percentInt -gt $Settings.AutoHibernatePercent))) {
+                $script:HibernateCountdownSec = -1
+                Update-AutoHibernateMenuText
+            }
+
+            # Top bar displays LIVE STOPWATCH (or Auto-Hibernate countdown if pending!)
+            if ($script:HibernateCountdownSec -ge 0) {
+                $Sep3.Visibility = [System.Windows.Visibility]::Visible
+                $TxtTimeIcon.Visibility = [System.Windows.Visibility]::Visible
+                $TxtRemaining.Visibility = [System.Windows.Visibility]::Visible
+                $TxtTimeIcon.Text = $IconSleep
+                $TxtTimeIcon.Foreground = $BrushRed
+                $TxtTimeIcon.Cursor = [System.Windows.Input.Cursors]::Hand
+                $TxtRemaining.Text = "Hiber in $($script:HibernateCountdownSec)s"
+                $TxtRemaining.Foreground = $BrushRedLight
+                $TxtRemaining.Cursor = [System.Windows.Input.Cursors]::Hand
+                $TxtRemaining.ToolTip = "Auto-Hibernate countdown! Click here or plug AC to cancel."
+            } else {
+                if ($Settings.Compact) {
+                    $Sep3.Visibility = [System.Windows.Visibility]::Collapsed
+                    $TxtTimeIcon.Visibility = [System.Windows.Visibility]::Collapsed
+                    $TxtRemaining.Visibility = [System.Windows.Visibility]::Collapsed
+                }
+                $TxtTimeIcon.Text = $IconClock
+                $TxtTimeIcon.Foreground = $BrushSky
+                $TxtTimeIcon.Cursor = [System.Windows.Input.Cursors]::SizeAll
+                $TxtRemaining.Text = $liveStopwatch
+                $TxtRemaining.Foreground = $BrushWhite
+                $TxtRemaining.Cursor = [System.Windows.Input.Cursors]::SizeAll
+                $TxtRemaining.ToolTip = "Active time on battery (excluding sleep) • Est. $estLeftStr remaining"
+            }
         }
 
         # ----------------- Session Tracker Card Rendering (Respects ShowSessionCard) -----------------
@@ -1852,7 +2162,11 @@ function Update-BatteryStats {
 
         # ----------------- Update Tray Tooltip (max 63 chars) -----------------
         $trayTip = if ($onBattery) {
-            "Bat: $percentInt% ($statusSummary) | $liveStopwatch | CPU: $celsius`°C"
+            if ($script:HibernateCountdownSec -ge 0) {
+                "HIBERNATING in $($script:HibernateCountdownSec)s ($percentInt%) | Click to cancel"
+            } else {
+                "Bat: $percentInt% ($statusSummary) | $liveStopwatch | CPU: $celsius`°C"
+            }
         } else {
             if ($Settings.ChargeTargetAlert -and ($percentInt -ge $Settings.ChargeTargetPercent)) {
                 "Target reached: $percentInt%! Unplug AC | CPU: $celsius`°C"
@@ -1878,6 +2192,7 @@ Set-CapacitySlotVisibility $Settings.ShowCapacitySlot
 Set-TdpSlotVisibility $Settings.ShowTdpSlot
 Update-ChargeAlertMenuText
 Update-PowerRecommendationMenuText
+Update-AutoHibernateMenuText
 Update-BatteryStats
 
 # Ensure window is explicitly restored and shown
